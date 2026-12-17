@@ -224,6 +224,10 @@ test('会话级归档 restore 装回原会话', async (t) => {
   const saved = h.readStore().overrides.saved[0]
   assert.equal(saved.sessionId, 'session-a')
 
+  // 归档会话仍然活着，restore 才沿用归属装回它；会话已不在时回落到全局
+  //（见「restore 的归档会话已不存在时回落到全局」）。
+  h.createAgent('session-a')
+
   await h.callTool({ action: 'override.restore', id: saved.id })
   const store = h.readStore()
   assert.deepEqual(store.overrides.contexts, {}, '不应污染全局')
@@ -328,4 +332,54 @@ test('工具列表只读：override 不影响 tools', async (t) => {
   const agent = h.createAgent('session-a')
   const result = (await agent.assemble(fixture()))
   assert.deepEqual(names(result.tools), ['shell', 'read'])
+})
+
+test('restore 可显式应用到指定会话并立即生效', async (t) => {
+  const h = await createHarness()
+  t.after(h.cleanup)
+
+  await h.callTool({ action: 'override.set', name: 'harness:identity', mode: 'replace', text: 'SAVED IDENTITY' })
+  await h.callTool({ action: 'override.clear', name: 'harness:identity' })
+  const saved = h.readStore().overrides.saved[0]
+
+  const a = h.createAgent('session-a')
+  await a.assemble(fixture())
+
+  const message = await h.callTool({ action: 'override.restore', id: saved.id, sessionId: 'session-a' })
+  assert.match(message, /session-a/)
+
+  const store = h.readStore()
+  assert.deepEqual(store.overrides.sections, {}, '不应写进全局规则')
+  assert.deepEqual(store.overrides.sessionSections['session-a']['harness:identity'], {
+    mode: 'replace',
+    text: 'SAVED IDENTITY',
+  })
+
+  const result = await a.assemble(fixture())
+  assert.equal(result.sections.find((section) => section.name === 'harness:identity').text, 'SAVED IDENTITY')
+})
+
+test('restore 的归档会话已不存在时回落到全局', async (t) => {
+  const h = await createHarness()
+  t.after(h.cleanup)
+
+  // 覆盖 → 恢复原文，覆盖文本归档时记住所属会话；这个会话随后再没出现过。
+  await h.callTool({
+    action: 'override.set',
+    name: 'app:web-surface',
+    mode: 'replace',
+    text: 'SESSION SAVED',
+    layer: 'context',
+    sessionId: 'session-gone',
+  })
+  await h.callTool({ action: 'override.clear', name: 'app:web-surface', layer: 'context', sessionId: 'session-gone' })
+  const saved = h.readStore().overrides.saved[0]
+  assert.equal(saved.sessionId, 'session-gone')
+
+  const message = await h.callTool({ action: 'override.restore', id: saved.id })
+  assert.match(message, /全局/)
+
+  const store = h.readStore()
+  assert.deepEqual(store.overrides.sessionContexts, {}, '不应写进一个没人看的死会话')
+  assert.deepEqual(store.overrides.contexts['app:web-surface'], { mode: 'replace', text: 'SESSION SAVED' })
 })

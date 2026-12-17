@@ -240,6 +240,16 @@ window.__ModuleLoader__.load({
       "移除": "Remove",
       "已保存": "Saved",
       "已保存的覆盖文本": "Saved override text",
+      "「应用到本会话」立即生效、只影响当前会话；「应用到全局」写进全局基线，新建会话才生效。归档所属的旧会话如果已经不在了，直接应用也会回落到全局。": "\"Apply to this session\" takes effect immediately and only for the current session; \"apply globally\" writes the global baseline and applies to new sessions. If the archived session no longer exists, applying falls back to global.",
+      "可应用的已保存覆盖（{n}）": "Saved overrides you can apply ({n})",
+      "点「应用」把这段覆盖文本写进本会话的系统提示词，立即生效；其他会话不受影响。": "Click Apply to write this override text into this session's system prompt immediately; other sessions are unaffected.",
+      "应用到本会话": "Apply to this session",
+      "应用到全局": "Apply globally",
+      "应用到当前会话（立即生效）": "Apply to the current session (effective immediately)",
+      "当前没有可应用的会话，改用「应用到全局」": "No session to apply to right now — use \"Apply globally\" instead",
+      "写入全局基线，新建会话生效": "Write to the global baseline; applies to new sessions",
+      "全局归档": "global archive",
+      "本会话": "this session",
       "已覆盖": "Overridden",
       "已覆盖 {n}": "Overridden {n}",
       "已禁用": "Disabled",
@@ -1101,6 +1111,7 @@ window.__ModuleLoader__.load({
       const [editing, setEditing] = React.useState('')
       const [draft, setDraft] = React.useState('')
       const [busy, setBusy] = React.useState('')
+      const [notice, setNotice] = React.useState('')
 
       const load = React.useCallback(async () => {
         setState((previous) => ({ ...previous, loading: true, error: '' }))
@@ -1159,8 +1170,12 @@ window.__ModuleLoader__.load({
 
       const run = async (label, payload) => {
         setBusy(label)
+        setNotice('')
         try {
-          await mutate(payload)
+          const data = await mutate(payload)
+          // 操作结果由 host 按当前界面语言生成；显示出来，用户才知道「应用」
+          // 到底落到了哪个作用域（本会话 / 全局）。
+          if (data?.message) setNotice(String(data.message))
           await load()
         } catch (failure) {
           setState((previous) => ({ ...previous, error: String(failure?.message ?? failure) }))
@@ -1230,6 +1245,7 @@ window.__ModuleLoader__.load({
           : null,
 
         state.error ? h('p', { style: S.error }, state.error) : null,
+        notice ? h('p', { style: S.hint }, notice) : null,
         state.reason ? h('p', { style: S.hint }, state.reason) : null,
 
         state.loaded
@@ -1292,6 +1308,8 @@ window.__ModuleLoader__.load({
                 h('div', { style: S.itemHead },
                   h('span', { style: S.label }, t('已保存的覆盖文本')),
                   h('span', { style: S.meta }, t('{n} 条', { n: savedOverrides.length }))),
+                h('p', { style: S.hint },
+                  t('「应用到本会话」立即生效、只影响当前会话；「应用到全局」写进全局基线，新建会话才生效。归档所属的旧会话如果已经不在了，直接应用也会回落到全局。')),
                 h('div', { style: S.list }, savedOverrides.map((item) => {
                   const text = String(item.text || '')
                   return h('div', { key: item.id, style: S.item },
@@ -1303,15 +1321,25 @@ window.__ModuleLoader__.load({
                       h('span', { style: { flex: 1 } }),
                       h('button', {
                         type: 'button',
-                        style: S.buttonTiny,
-                        disabled: busy === item.id,
-                        onClick: () => run(item.id, { action: 'override.restore', id: item.id }),
-                      }, t('应用')),
+                        style: S.buttonPrimary,
+                        disabled: Boolean(busy) || !state.sessionId,
+                        title: state.sessionId
+                          ? t('应用到当前会话（立即生效）')
+                          : t('当前没有可应用的会话，改用「应用到全局」'),
+                        onClick: () => run(item.id, { action: 'override.restore', id: item.id, sessionId: state.sessionId }),
+                      }, t('应用到本会话')),
                       h('button', {
                         type: 'button',
                         style: S.buttonTiny,
-                        disabled: busy === item.id,
-                        onClick: () => run(item.id, { action: 'override.forget', id: item.id }),
+                        disabled: Boolean(busy),
+                        title: t('写入全局基线，新建会话生效'),
+                        onClick: () => run(`${item.id}:global`, { action: 'override.restore', id: item.id }),
+                      }, t('应用到全局')),
+                      h('button', {
+                        type: 'button',
+                        style: S.buttonTiny,
+                        disabled: Boolean(busy),
+                        onClick: () => run(`${item.id}:forget`, { action: 'override.forget', id: item.id }),
                       }, t('删除'))),
                     h(ClampedText, { text, limit: 160, style: S.text }))
                 })))
@@ -1741,6 +1769,11 @@ window.__ModuleLoader__.load({
       const items = preview?.items ?? []
       const previewText = preview?.text ?? ''
       const temps = state.temporary.filter((item) => !item.sessionId || item.sessionId === sessionId)
+      // 归档条目：属于本会话的、以及全局归档的都能应用到这个会话；别的会话的
+      // 归档不在这里出现（应用了只会落到一个不相关的会话上），这正是旧版本
+      // 「点了应用没反应」的根源。
+      const savedForSession = (Array.isArray(assembly?.overrides?.saved) ? assembly.overrides.saved : [])
+        .filter((item) => !item.sessionId || item.sessionId === sessionId)
 
       return h('div', { style: { ...S.page, paddingTop: '16px' } },
         h('div', { style: S.head },
@@ -1800,6 +1833,26 @@ window.__ModuleLoader__.load({
                   .map((item) => `${item.title || item.id}${item.agentScope && item.agentScope !== 'inherit' ? (item.agentScope === 'main' ? t('（仅主代理）') : t('（仅子代理）')) : ''}`)
                   .join(' · ')
                 : t('没有从档案继承任何条目'))))))
+          : null,
+
+        savedForSession.length
+          ? h('section', { style: S.card },
+            h('h3', { style: S.cardTitle }, t('可应用的已保存覆盖（{n}）', { n: savedForSession.length })),
+            h('p', { style: S.hint }, t('点「应用」把这段覆盖文本写进本会话的系统提示词，立即生效；其他会话不受影响。')),
+            h('div', { style: S.list }, savedForSession.map((item) => h('div', { key: item.id, style: S.item },
+              h('div', { style: S.itemHead },
+                h('span', { style: S.itemTitle }, item.name),
+                h('span', { style: S.tag }, item.layer === 'contexts' ? 'context' : 'section'),
+                item.sessionId ? h('span', { style: S.tag }, t('本会话')) : h('span', { style: S.tag }, t('全局归档')),
+                h('span', { style: S.meta }, t('{n} 字', { n: String(item.text || '').length })),
+                h('span', { style: { flex: 1 } }),
+                h('button', {
+                  type: 'button',
+                  style: S.buttonPrimary,
+                  disabled: busy,
+                  onClick: () => runOverride(item.id, { action: 'override.restore', id: item.id }),
+                }, t('应用'))),
+              h(ClampedText, { text: String(item.text || ''), limit: 160, style: S.text })))))
           : null,
 
         h('details', { style: S.card },

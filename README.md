@@ -38,6 +38,8 @@
 - **父子智能体作用域** —— 条目可选「主+子代理 / 仅主代理 / 仅子代理」，判定依据是框架写入的 `origin` / `parentSession` / `delegationDepth`。
 - **改动时机分两条路** —— 全局改完等下一个会话，会话页改完立即生效且只影响那一个会话。原因是提示词前缀缓存：前缀一动，整段缓存作废。
 - **真实装配快照** —— 每轮记录 `system-prompt/assemble` 的结果，可枚举 agent 作用域的段落和全部工具，是唯一能看到子代理提示词的地方。
+- **工具提示词可卸载** —— 模型可以在自己的会话里用 `tool.unload` 把某个工具的 `tool:<name>` 提示词（连同 `tool:<name>:*` 上下文）卸载掉，`tool.load` 装回，`tool.list` 查看状态；只影响本会话，立即生效。
+- **已保存的覆盖能应用回去** —— 恢复默认时归档的覆盖文本可以一键应用到当前会话（立即生效）或全局基线（新建会话生效）；归档会话已经不在时自动回落到全局。
 - **工具 + HTTP 接口** —— 全部能力都能从 `prompt_manager` 工具或 `/prompt-manager/api` 调用，Web 界面只是其中一层壳。
 
 **English:**
@@ -49,6 +51,8 @@
 - **Parent/child agent scope** — entries can be marked "main + subagent / main only / subagent only", decided from the `origin` / `parentSession` / `delegationDepth` the framework writes into `SessionHeader`.
 - **Two change timings, on purpose** — global changes wait for the next session; session-page changes apply immediately and only to that one session. The reason is prompt prefix caching: move the prefix and the whole cache is invalidated.
 - **Real assembly snapshots** — every turn records the result of `system-prompt/assemble`, enumerating agent-scoped sections and all tools. It is the only place you can see a subagent's prompt.
+- **Tool prompts can be unloaded** — the model can `tool.unload` a tool's `tool:<name>` prompt section (and its `tool:<name>:*` contexts) inside its own session, `tool.load` it back, and `tool.list` the current state. Session-scoped and immediate.
+- **Saved overrides apply back** — text archived when a default was restored can be applied to the current session (immediate) or to the global baseline (next session); an archived session that no longer exists falls back to global.
 - **Tool + HTTP API** — everything is reachable through the `prompt_manager` tool or `/prompt-manager/api`. The Web UI is just a shell over that.
 
 ## 🚀 安装 · Installation
@@ -144,9 +148,9 @@ dsh plugin --profile web update  @vertixara/dsh-prompt-manager@latest
 
 **A temporary entry is stored under the session that created it**, but it follows the parent chain down to that session's subagents and grandchildren — otherwise anything you write on a session tab for subagents would never reach them. Unrelated sessions stay isolated.
 
-所有提示词都按**字面量**注入：`{{...}}` 不会被当成变量解析。宿主默认会解析，遇到未定义的变量直接抛异常让整轮装配失败，写一句模板示例就能搞坏一个会话。
+提示词中的 `{{变量}}` 采用**软替换**：宿主本轮已注册且有值的变量（如 `{{model}}`、`{{provider}}`）会被替换，其余未知或格式不合法的 `{{...}}` 一律按字面量保留。宿主默认的严格插值遇到未定义变量会直接抛异常让整轮装配失败，软替换既允许使用宿主变量，也避免模板示例或笔误搞坏会话。
 
-**Every prompt is injected literally:** `{{...}}` is never treated as a variable reference. The host interpolates by default, and an undefined variable throws and fails the entire assembly — one example template would be enough to break a session.
+**`{{variable}}` uses soft interpolation:** variables registered by the host with a string value for the current turn (such as `{{model}}` and `{{provider}}`) are substituted, while any unknown or malformed `{{...}}` is kept verbatim. The host's strict interpolation throws on undefined variables and fails the entire assembly; soft interpolation lets you use host variables without letting template examples or typos break a session.
 
 ## 🧭 核心概念 · Core concepts
 
@@ -243,9 +247,9 @@ diff 里新增行是黄色、删除行是红色，行内高亮用 `color-mix` �
 }
 ```
 
-工作区键是**归一化路径**（小写、正斜杠）。`saved` 是覆盖文本归档：恢复默认或一键恢复时自动写入，可在面板点「应用」重新装上，最多保留 100 条；来自某个会话的覆盖会带上 `sessionId`，应用时回到那个会话。
+工作区键是**归一化路径**（小写、正斜杠）。`saved` 是覆盖文本归档：恢复默认或一键恢复时自动写入，可在面板点「应用」重新装上，最多保留 100 条；来自某个会话的覆盖会带上 `sessionId`，应用时优先回到那个会话，那个会话已经不在运行时回落到全局。`override.restore` 也可以显式带 `sessionId` 把归档应用到指定会话。
 
-**Workspace keys are normalized paths** (lowercase, forward slashes). `saved` is an archive of overridden text: written automatically when you restore a default or restore everything, re-appliable from the panel, capped at 100 entries. Overrides that came from a session carry a `sessionId` and are re-applied to that session.
+**Workspace keys are normalized paths** (lowercase, forward slashes). `saved` is an archive of overridden text: written automatically when you restore a default or restore everything, re-appliable from the panel, capped at 100 entries. Overrides that came from a session carry a `sessionId`; they go back to that session when it is still running and fall back to global otherwise. `override.restore` also accepts an explicit `sessionId` to target one session.
 
 `version` 是**数据格式版本**，跟包版本无关。旧 store 会自动补齐缺失字段。
 
@@ -259,6 +263,7 @@ diff 里新增行是黄色、删除行是红色，行内高亮用 `color-mix` �
 list | preview | library.add | library.update | library.remove
 apply.toggle | apply.default | apply.hotReload
 override.set | override.clear | override.toggle | override.reset | override.restore | override.forget
+tool.list | tool.unload | tool.load
 temp.add | temp.remove | reload | path
 ```
 
@@ -267,6 +272,10 @@ temp.add | temp.remove | reload | path
 `override.set` 需要 `name` + `mode`（`disable` / `replace` / `enable`），可带 `layer`（`section` / `context`，默认 section）。带 `sessionId` 只写该会话的规则（立即生效），不带则写全局基线（新建会话生效）。
 
 **`override.set` takes `name` + `mode`** (`disable` / `replace` / `enable`) and an optional `layer` (`section` / `context`, defaulting to section). Pass `sessionId` to write a session rule (immediate); omit it to write the global baseline (next session).
+
+`tool.unload` / `tool.load` 的 `name` 接受工具名（`pwsh`）、完整段落名（`tool:pwsh`）或 `*`（全部工具提示词）。模型调用时默认作用于它自己的会话（宿主传进来的 `exec.agent`），立即生效；面板或 HTTP 调用不带 `sessionId` 时写全局基线。
+
+**`tool.unload` / `tool.load` accept a tool name (`pwsh`), a full section name (`tool:pwsh`), or `*`** for every tool prompt. A model call defaults to the calling session (`exec.agent` from the host) and applies immediately; a panel or HTTP call without `sessionId` writes the global baseline.
 
 HTTP 端点挂在 `/prompt-manager/api`，都接受 `sessionId`：
 

@@ -133,10 +133,10 @@ test('ClampedText：截断只是显示层，展开内容与原文完全一致', 
   assert.equal(ui.find(opened, 'p').children[0], text)
 })
 
-test('client.js：四处长正文都走 ClampedText，没有残留的手工 slice', () => {
+test('client.js：长正文都走 ClampedText，没有残留的手工 slice', () => {
   // 防回归：以后加新列表别又写回 `${text.slice(0, 160)}…`。
   const manual = source.match(/text\.length > \d+ \?/g) || []
   assert.deepEqual(manual, [], `还有手工截断没换掉：${manual.join(', ')}`)
   const uses = source.match(/h\(ClampedText, \{/g) || []
-  assert.equal(uses.length, 4, '四处长正文都应当走 ClampedText')
+  assert.equal(uses.length, 5, '所有长正文都应当走 ClampedText')
 })

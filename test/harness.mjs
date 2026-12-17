@@ -129,9 +129,11 @@ export async function createHarness(options = {}) {
     }
   }
 
-  const callTool = async (args) => {
+  const callTool = async (args, exec) => {
     if (!tool) throw new Error('prompt_manager tool was not registered')
-    return tool.execute(args)
+    // 第二个参数是宿主的 ToolExecutionInput：模型调用时 exec.agent 指向调用者，
+    // tool.unload / tool.load 靠它判断「自己的会话」。不给就等同于 HTTP 调用。
+    return tool.execute(args, exec)
   }
 
   // 没有写入过的仓库文件不存在，读它就是「空仓库」，不该当成失败。

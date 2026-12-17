@@ -25,6 +25,23 @@ import { homedir } from 'node:os'
 const STORE_VERSION = 2
 const DEFAULT_ORDER = 9000
 const SECTION_PREFIX = 'prompt-manager:'
+/** 宿主认可的变量名写法；不匹配的一律当普通文字。 */
+const PROMPT_VARIABLE_NAME = /^[a-z][a-z0-9_]*$/
+
+/**
+ * 只替换宿主真正注册过的 {{variable}}，其余 {{...}} 原样保留。
+ * 宿主的插值是严格的（未知变量直接抛异常），所以本插件不能声明 interpolate: true；
+ * 但完全不做解析又会连 {{model}} 一起冻住，这里补上这一半。
+ */
+export function applyKnownVariables(text, variables) {
+  if (typeof text !== 'string' || !text.includes('{{') || !variables) return text
+  return text.replace(/\{\{([^{}]*)\}\}/g, (whole, name) => {
+    if (!PROMPT_VARIABLE_NAME.test(name)) return whole
+    if (!Object.hasOwn(variables, name)) return whole
+    const value = variables[name]
+    return typeof value === 'string' ? value : whole
+  })
+}
 
 export const inject = ['systemPrompt', 'tools', 'webServer']
 
@@ -451,7 +468,7 @@ export function apply(ctx, config = {}) {
    * `reload` 也在此列：它不改文档，而且它恰恰是「重新读一次、说不定就好了」的
    * 那条路，挡掉它等于把用户自救的唯一入口也关了。
    */
-  const READONLY_ACTIONS = new Set(['list', 'preview', 'path', 'reload'])
+  const READONLY_ACTIONS = new Set(['list', 'preview', 'path', 'reload', 'tool.list', 'tools'])
 
   const sessionFacts = new Map()
   // 最近一次真实装配的内容，按 sessionId 存放，供面板枚举 agent 作用域的段落。
@@ -1295,33 +1312,50 @@ function workspaceEntries(document = state.document) {
           const items = resolveDynamicItems(facts, live.document)
           const hasRules = Object.keys(sectionRules).length > 0 || Object.keys(contextRules).length > 0
 
+          const downstreamSections = Array.isArray(downstream?.sections) ? downstream.sections : []
+          const downstreamContexts = Array.isArray(downstream?.contexts) ? downstream.contexts : []
+          // 变量表随装配下发（agent loop 每轮注册 model / provider 等）。
+          const variables = downstream?.variables ?? assembly?.variables ?? undefined
+          const hasStaticInterpolation = Boolean(
+            variables && downstreamSections.some((section) =>
+              String(section?.name ?? '').startsWith(SECTION_PREFIX)
+              && typeof section?.text === 'string'
+              && section.text.includes('{{')
+            )
+          )
+
           // 先留一份规则应用之前的原始装配：面板必须能看到被禁用的条目，
           // 否则一旦禁用就没有入口把它重新打开。
           const toEntry = (entry) => ({
             name: String(entry?.name ?? ''),
             text: typeof entry?.text === 'string' ? entry.text : String(entry?.text ?? ''),
           })
-          const rawSections = (Array.isArray(downstream?.sections) ? downstream.sections : []).map(toEntry)
-          const rawContexts = (Array.isArray(downstream?.contexts) ? downstream.contexts : []).map(toEntry)
+          const rawSections = downstreamSections.map(toEntry)
+          const rawContexts = downstreamContexts.map(toEntry)
           const rawTools = (downstream?.tools ?? []).map((tool) => ({
             name: String(tool?.name ?? ''),
             description: String(tool?.description ?? ''),
             parameterKeys: Object.keys(tool?.parameters?.properties ?? {}),
           }))
 
-          if (!hasRules && !items.length) {
+          if (!hasRules && !items.length && !hasStaticInterpolation) {
             recordSnapshot(sessionId, { sections: rawSections, contexts: rawContexts, tools: rawTools, injected: [] })
             return downstream
           }
 
           // 1) 内置段落：disable 直接移除，replace 换文本。
           const sections = []
-          for (const section of Array.isArray(downstream?.sections) ? downstream.sections : []) {
+          for (const section of downstreamSections) {
             const rule = sectionRules[section?.name]
             if (rule?.mode === 'disable') continue
             if (rule?.mode === 'replace') {
-              // 覆盖文本同样是用户输入，不能当模板解析。
-              sections.push({ ...section, text: rule.text, interpolate: false })
+              // 覆盖文本同样是用户输入，不能交由宿主严格解析；只软替换已知变量。
+              sections.push({ ...section, text: applyKnownVariables(rule.text, variables), interpolate: false })
+              continue
+            }
+            // 静态注入的库条目同样归 PM 所有，一并允许 {{model}} 这类引用。
+            if (String(section?.name ?? '').startsWith(SECTION_PREFIX)) {
+              sections.push({ ...section, text: applyKnownVariables(section?.text, variables) })
               continue
             }
             sections.push(section)
@@ -1329,11 +1363,11 @@ function workspaceEntries(document = state.document) {
 
           // 2) contexts 同样处理；required 的 context 若被移除，由框架决定是否恢复。
           const contexts = []
-          for (const entry of Array.isArray(downstream?.contexts) ? downstream.contexts : []) {
+          for (const entry of downstreamContexts) {
             const rule = contextRules[entry?.name]
             if (rule?.mode === 'disable') continue
             if (rule?.mode === 'replace') {
-              contexts.push({ ...entry, text: rule.text, interpolate: false })
+              contexts.push({ ...entry, text: applyKnownVariables(rule.text, variables), interpolate: false })
               continue
             }
             contexts.push(entry)
@@ -1348,7 +1382,7 @@ function workspaceEntries(document = state.document) {
             const name = sectionName(item.id, item.source)
             if (existing.has(name)) continue
             const rule = sectionRules[name]
-            const text = rule?.mode === 'replace' ? rule.text : item.text
+            const text = applyKnownVariables(rule?.mode === 'replace' ? rule.text : item.text, variables)
             allExtras.push({ name, text, interpolate: false })
           }
           // 被禁用的动态条目仍要记进快照，否则面板上没有入口把它打开。
@@ -1517,6 +1551,54 @@ function workspaceEntries(document = state.document) {
       `${Object.keys(document.applications.workspaces).length} 个工作区有应用配置，${document.temporary.length} 条临时条目`
   }
 
+  function emptyOverrides() {
+    return { enabled: false, sections: {}, contexts: {}, sessionSections: {}, sessionContexts: {}, saved: [] }
+  }
+
+  /**
+   * 「工具提示词」的权威清单：某个会话最近一次真实装配里以 tool: 开头的
+   * section 与 context。快照是唯一能枚举它们的来源 —— 工具由各自的插件在
+   * agent 作用域注册，assemble({}) 拿不到。
+   */
+  function toolPromptInventory(sessionId) {
+    const snapshot = sessionId
+      ? assemblySnapshots.get(sessionId)
+      : [...assemblySnapshots.entries()].sort((left, right) => (right[1].at ?? 0) - (left[1].at ?? 0))[0]?.[1]
+    const names = (list) => [...new Set((Array.isArray(list) ? list : [])
+      .map((entry) => String(entry?.name ?? ''))
+      .filter((name) => name.startsWith('tool:')))]
+    return { sections: names(snapshot?.sections), contexts: names(snapshot?.contexts) }
+  }
+
+  /** name 参数 → 要写的规则名。`*` 是全部；具体工具连它的 tool:<name>:* 上下文一起算。 */
+  function resolveToolPromptTargets(requested, inventory) {
+    if (requested === '*' || requested.toLowerCase() === 'all') {
+      return { sections: inventory.sections, contexts: inventory.contexts }
+    }
+    const name = requested.startsWith('tool:') ? requested : `tool:${requested}`
+    return {
+      // 快照里暂时没有这个段落也照写：规则对下一轮装配同样有效。
+      sections: [name],
+      contexts: inventory.contexts.filter((entry) => entry === name || entry.startsWith(`${name}:`)),
+    }
+  }
+
+  /** 某个 tool 段落此刻在目标会话里的状态：on（生效）/ off（被卸载）/ replaced（被覆盖）。 */
+  function toolPromptState(overrides, layer, name, sessionId) {
+    if (overrides?.enabled !== true) return 'on'
+    const globalKey = layer === 'contexts' ? 'contexts' : 'sections'
+    const sessionKey = layer === 'contexts' ? 'sessionContexts' : 'sessionSections'
+    const globalRules = overrides?.[globalKey] ?? {}
+    const baseline = sessionId
+      ? sessionBaselines.get(sessionId)?.[globalKey] ?? globalRules
+      : globalRules
+    const sessionRules = sessionId ? overrides?.[sessionKey]?.[sessionId] ?? {} : {}
+    const rule = sessionRules[name] ?? baseline[name]
+    if (rule?.mode === 'disable') return 'off'
+    if (rule?.mode === 'replace') return 'replaced'
+    return 'on'
+  }
+
   const toolDefinition = {
     name: 'prompt_manager',
     description:
@@ -1529,9 +1611,14 @@ function workspaceEntries(document = state.document) {
       'becomes hot-injected too when apply.hotReload is on for it. ' +
       'Built-in sections (Harness and other plugins) can be turned off or replaced via ' +
       'override.set / override.clear / override.toggle; overrides only apply while the master switch is on. ' +
+      'Each tool contributes a tool:<name> prompt section and may add tool:<name>:* runtime contexts; ' +
+      'tool.unload removes those from the calling session only (immediately), tool.load puts them back, ' +
+      'and tool.list reports which tool prompts that session currently shows. name accepts one tool name ' +
+      'or * for every tool prompt. ' +
       'Actions: list, preview, library.add, library.update, library.remove, ' +
       'apply.toggle, apply.default, apply.hotReload, override.set, override.clear, override.toggle, ' +
       'override.reset, override.restore, override.forget, ' +
+      'tool.list, tool.unload, tool.load, ' +
       'temp.add, temp.remove, reload, path.',
     // register() takes an already-compiled raw JSON Schema.
     parameters: {
@@ -1540,7 +1627,7 @@ function workspaceEntries(document = state.document) {
         action: {
           type: 'string',
           description:
-            'list | preview | library.add | library.update | library.remove | apply.toggle | apply.default | apply.hotReload | override.set | override.clear | override.toggle | override.reset | override.restore | override.forget | temp.add | temp.remove | reload | path',
+            'list | preview | library.add | library.update | library.remove | apply.toggle | apply.default | apply.hotReload | override.set | override.clear | override.toggle | override.reset | override.restore | override.forget | tool.list | tool.unload | tool.load | temp.add | temp.remove | reload | path',
         },
         id: { type: 'string', description: 'Entry id for library/temp entries, or saved-override id for override.restore / override.forget' },
         title: { type: 'string', description: 'Human-readable title' },
@@ -1550,8 +1637,20 @@ function workspaceEntries(document = state.document) {
         workspacePath: { type: 'string', description: 'Workspace directory for scope=workspace or apply.default' },
         enabled: { type: 'boolean', description: 'For apply.toggle, apply.hotReload, override.toggle: true enables, false disables' },
         isDefault: { type: 'boolean', description: 'For apply.default: mark or unmark as a workspace default entry' },
-        sessionId: { type: 'string', description: 'Session id: temp.add / preview, or per-session context overrides (override.set / override.clear / override.reset)' },
-        name: { type: 'string', description: 'For override.set / override.clear: exact section or context name, e.g. harness:identity' },
+        sessionId: {
+          type: 'string',
+          description:
+            'Session id: temp.add / preview; per-session override targets (override.set / override.clear / ' +
+            'override.reset); the session a saved override should be applied to (override.restore); or the ' +
+            'tool prompt target (tool.list / tool.unload / tool.load). Omit it to use the calling session ' +
+            'for tool.* actions.',
+        },
+        name: {
+          type: 'string',
+          description:
+            'Exact section or context name for override.set / override.clear (e.g. harness:identity), ' +
+            'or a tool name — pwsh, tool:pwsh, or * for every tool prompt — for tool.unload / tool.load.',
+        },
         mode: { type: 'string', description: 'For override.set: disable | replace' },
         layer: { type: 'string', description: 'For override.set / override.clear: section | context (default section)' },
         agentScope: {
@@ -1567,7 +1666,10 @@ function workspaceEntries(document = state.document) {
       schema: { type: 'string' },
       render: (_args, value) => [{ type: 'text', text: String(value) }],
     },
-    async execute(args) {
+    // 第二个参数是宿主传进来的执行上下文（ToolExecutionInput）。模型调用时
+    // exec.agent 就是发起调用的那个 agent，tool.unload / tool.load 靠它把改动
+    // 落在调用者自己的会话上——模型不需要知道自己的 sessionId。
+    async execute(args, exec) {
       // 所有 action 串行执行，并在锁内重新读盘：并发调用若各自基于内存里的同一份
       // 旧文档修改再写回，就会互相覆盖——两边都返回成功，却只剩一个结果。
       return withWriteLock(async () => {
@@ -1590,13 +1692,16 @@ function workspaceEntries(document = state.document) {
         // 否则旧 agent 的静态段落一直停在旧文档上，直到下一次 apply 才恢复。
         // adoptLegacyAgents 幂等：旧 Set 消费过之后就是空转。
         if (ok) adoptLegacyAgents()
-        return runAction(args)
+        return runAction(args, { callerSessionId: sessionIdOf(exec?.agent) })
       })
     },
   }
 
-  async function runAction(args) {
+  async function runAction(args, runtime = {}) {
     const action = String(args?.action ?? 'list').toLowerCase()
+    const explicitSession = typeof args?.sessionId === 'string' ? args.sessionId.trim() : ''
+    // 模型调用时拿得到自己的会话；HTTP/界面调用没有 agent，只能靠显式 sessionId。
+    const callerSession = explicitSession || (typeof runtime.callerSessionId === 'string' ? runtime.callerSessionId.trim() : '')
 
       if (action === 'path') {
         return `${storeFile}\n(${summary()})`
@@ -1953,37 +2058,49 @@ function workspaceEntries(document = state.document) {
         const document = state.document
         const id = typeof args?.id === 'string' ? args.id.trim() : ''
         if (!id) return hT('error: override.restore 需要 id', 'error: override.restore requires id')
-        const current = document.overrides ?? {
-          enabled: false,
-          sections: {},
-          contexts: {},
-          sessionSections: {},
-          sessionContexts: {},
-          saved: [],
-        }
+        const current = document.overrides ?? emptyOverrides()
         const item = (current.saved ?? []).find((entry) => entry.id === id)
         if (!item) return hT(`error: 找不到已保存的覆盖 ${id}`, `error: saved override not found: ${id}`)
 
-        // 来自某会话的覆盖，装回那个会话，不污染全局。
-        if (item.sessionId) {
-          const bucketKey = item.layer === 'contexts' ? 'sessionContexts' : 'sessionSections'
+        // 目标会话：显式传入优先 —— 界面上的「应用到本会话」走这条，立刻生效。
+        // 没传时沿用归档归属；但如果那个会话早就不在了，装回去只会落进一个没人
+        // 看的死会话，界面上看起来就是「点了应用没反应」。所以失效归属回落到全局，
+        // 至少新建会话能拿到这段文本。
+        const requestedSession = typeof args?.sessionId === 'string' ? args.sessionId.trim() : ''
+        const archivedSession = typeof item.sessionId === 'string' ? item.sessionId.trim() : ''
+        const archivedAgent = archivedSession ? liveAgent(runningAgents.get(archivedSession)) : null
+        // liveAgent 落空时返回 null（不是 undefined）—— 这里必须按布尔判断，
+        // 否则 `!== undefined` 会把每个失效归档都当成活会话。
+        const archivedAlive = archivedSession !== ''
+          && (Boolean(archivedAgent) || sessionFacts.has(archivedSession))
+        const targetSession = requestedSession || (archivedAlive ? archivedSession : '')
+        const layerKey = item.layer === 'contexts' ? 'contexts' : 'sections'
+        const layerLabel = layerKey === 'contexts' ? 'context' : 'section'
+        const rule = { mode: 'replace', text: item.text }
+
+        // 装回会话：写会话级规则，立即生效，且不污染全局。
+        if (targetSession) {
+          const bucketKey = layerKey === 'contexts' ? 'sessionContexts' : 'sessionSections'
           const bucket = { ...(current[bucketKey] ?? {}) }
-          const sessionRules = { ...(bucket[item.sessionId] ?? {}) }
-          sessionRules[item.name] = { mode: 'replace', text: item.text }
-          bucket[item.sessionId] = sessionRules
+          const sessionRules = { ...(bucket[targetSession] ?? {}) }
+          sessionRules[item.name] = rule
+          bucket[targetSession] = sessionRules
           await saveStore({ ...document, overrides: { ...current, enabled: true, [bucketKey]: bucket } })
           refreshRunningAgents()
           return hT(
-        `已应用保存的覆盖：${item.name}（仅会话 ${item.sessionId}，立即生效）`,
-        `Applied saved override: ${item.name} (session ${item.sessionId} only, effective immediately)`,
-      )
+            `已应用保存的覆盖：${item.name}（${layerLabel}，仅会话 ${targetSession}，立即生效）`,
+            `Applied saved override: ${item.name} (${layerLabel}, session ${targetSession} only, effective immediately)`,
+          )
         }
 
-        const rules = { ...(current[item.layer] ?? {}) }
-        rules[item.name] = { mode: 'replace', text: item.text }
-        await saveStore({ ...document, overrides: { ...current, enabled: true, [item.layer]: rules } })
+        const rules = { ...(current[layerKey] ?? {}) }
+        rules[item.name] = rule
+        await saveStore({ ...document, overrides: { ...current, enabled: true, [layerKey]: rules } })
         refreshRunningAgents()
-        return hT(`已应用保存的覆盖：${item.name}`, `Applied saved override: ${item.name}`)
+        return hT(
+          `已应用保存的覆盖：${item.name}（${layerLabel}，全局，新建会话生效）`,
+          `Applied saved override: ${item.name} (${layerLabel}, global, applies to new sessions)`,
+        )
       }
       if (action === 'override.forget') {
         const document = state.document
@@ -1994,6 +2111,129 @@ function workspaceEntries(document = state.document) {
         if (saved.length === (current.saved ?? []).length) return hT(`error: 找不到已保存的覆盖 ${id}`, `error: saved override not found: ${id}`)
         await saveStore({ ...document, overrides: { ...current, saved } })
         return hT(`已删除保存的覆盖 ${id}`, `Deleted saved override ${id}`)
+      }
+      if (action === 'tool.list' || action === 'tools') {
+        // 给模型看的「哪段工具提示词还在」清单。快照记录的是规则应用前的原始
+        // 装配，所以被卸载的段落仍会列出来 —— 否则模型就找不到入口把它装回去。
+        const overrides = state.document.overrides ?? emptyOverrides()
+        const targetSession = explicitSession || callerSession
+        const inventory = toolPromptInventory(targetSession)
+        const where = targetSession ? hT(`会话 ${targetSession}`, `session ${targetSession}`) : hT('最近装配的会话', 'the most recently assembled session')
+        const lines = [hT(
+          `工具提示词（${where}）：${inventory.sections.length} 段 section，${inventory.contexts.length} 个 context`,
+          `Tool prompts (${where}): ${inventory.sections.length} sections, ${inventory.contexts.length} contexts`,
+        )]
+        if (!inventory.sections.length && !inventory.contexts.length) {
+          lines.push(hT(
+            '本进程内还没有该会话的装配记录：先让它产生一轮回复，再刷新。',
+            'No assembly recorded for that session yet — let it produce one reply, then retry.',
+          ))
+        }
+        for (const name of inventory.sections) {
+          lines.push(`- ${name} | ${toolPromptState(overrides, 'sections', name, targetSession)}`)
+        }
+        for (const name of inventory.contexts) {
+          lines.push(`- ${name} | ${toolPromptState(overrides, 'contexts', name, targetSession)} | context`)
+        }
+        return lines.join('\n')
+      }
+      if (action === 'tool.unload' || action === 'tool.disable') {
+        const document = state.document
+        const requested = typeof args?.name === 'string' ? args.name.trim() : ''
+        if (!requested) return hT('error: tool.unload 需要 name（工具名或 *）', 'error: tool.unload requires name (a tool name or *)')
+        const current = document.overrides ?? emptyOverrides()
+        // 模型调用时落在它自己的会话上：立即生效，且不影响别的会话。
+        const targetSession = explicitSession || callerSession
+        const targets = resolveToolPromptTargets(requested, toolPromptInventory(targetSession))
+        const next = { ...current, enabled: true }
+        let count = 0
+        for (const [layerKey, names] of [['sections', targets.sections], ['contexts', targets.contexts]]) {
+          if (!names.length) continue
+          if (targetSession) {
+            const bucketKey = layerKey === 'contexts' ? 'sessionContexts' : 'sessionSections'
+            const bucket = { ...(next[bucketKey] ?? {}) }
+            const rules = { ...(bucket[targetSession] ?? {}) }
+            for (const name of names) {
+              rules[name] = { mode: 'disable' }
+              count += 1
+            }
+            bucket[targetSession] = rules
+            next[bucketKey] = bucket
+            continue
+          }
+          const rules = { ...(next[layerKey] ?? {}) }
+          for (const name of names) {
+            rules[name] = { mode: 'disable' }
+            count += 1
+          }
+          next[layerKey] = rules
+        }
+        if (!count) {
+          return hT(`error: 没有匹配的工具提示词 ${requested}`, `error: no tool prompt matched ${requested}`)
+        }
+        await saveStore({ ...document, overrides: next })
+        refreshRunningAgents()
+        const names = [...targets.sections, ...targets.contexts].join(', ')
+        return targetSession
+          ? hT(
+            `已卸载工具提示词 ${count} 项（仅会话 ${targetSession}，立即生效）：${names}`,
+            `Unloaded ${count} tool prompt item(s) for session ${targetSession} only (effective immediately): ${names}`,
+          )
+          : hT(
+            `已卸载工具提示词 ${count} 项（全局，新建会话生效）：${names}`,
+            `Unloaded ${count} tool prompt item(s) globally (applies to new sessions): ${names}`,
+          )
+      }
+      if (action === 'tool.load' || action === 'tool.enable') {
+        const document = state.document
+        const requested = typeof args?.name === 'string' ? args.name.trim() : ''
+        if (!requested) return hT('error: tool.load 需要 name（工具名或 *）', 'error: tool.load requires name (a tool name or *)')
+        const current = document.overrides ?? emptyOverrides()
+        const targetSession = explicitSession || callerSession
+        const targets = resolveToolPromptTargets(requested, toolPromptInventory(targetSession))
+        const next = { ...current }
+        let count = 0
+        for (const [layerKey, names] of [['sections', targets.sections], ['contexts', targets.contexts]]) {
+          if (!names.length) continue
+          if (targetSession) {
+            const bucketKey = layerKey === 'contexts' ? 'sessionContexts' : 'sessionSections'
+            const bucket = { ...(next[bucketKey] ?? {}) }
+            const rules = { ...(bucket[targetSession] ?? {}) }
+            // 全局基线若禁用了这一段，删掉会话规则并不能让它回来 —— 要写一条
+            // enable 明确推翻基线；否则只删会话规则即可。
+            const baseline = sessionBaselines.get(targetSession)?.[layerKey] ?? (next[layerKey] ?? {})
+            for (const name of names) {
+              delete rules[name]
+              if (baseline[name]?.mode === 'disable') rules[name] = { mode: 'enable' }
+              count += 1
+            }
+            if (Object.keys(rules).length) bucket[targetSession] = rules
+            else delete bucket[targetSession]
+            next[bucketKey] = bucket
+            continue
+          }
+          const rules = { ...(next[layerKey] ?? {}) }
+          for (const name of names) {
+            delete rules[name]
+            count += 1
+          }
+          next[layerKey] = rules
+        }
+        if (!count) {
+          return hT(`error: 没有匹配的工具提示词 ${requested}`, `error: no tool prompt matched ${requested}`)
+        }
+        await saveStore({ ...document, overrides: next })
+        refreshRunningAgents()
+        const names = [...targets.sections, ...targets.contexts].join(', ')
+        return targetSession
+          ? hT(
+            `已重新加载工具提示词 ${count} 项（仅会话 ${targetSession}，立即生效）：${names}`,
+            `Reloaded ${count} tool prompt item(s) for session ${targetSession} only (effective immediately): ${names}`,
+          )
+          : hT(
+            `已重新加载工具提示词 ${count} 项（全局，新建会话生效）：${names}`,
+            `Reloaded ${count} tool prompt item(s) globally (applies to new sessions): ${names}`,
+          )
       }
       if (action === 'temp.add') {
         const document = state.document
